@@ -533,6 +533,8 @@ struct ring_input_list {
 	__s32 count;
 	__s32 reserved;
 	__s32 is_last_slice[VENC_MAX_FB_NUM];
+	/* Aligns struct venc_vsi.venc to 2408 to match stock VCP firmware ABI */
+	__s32 reserved_ext[VENC_MAX_FB_NUM];
 };
 
 /*
