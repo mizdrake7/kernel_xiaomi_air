@@ -4526,7 +4526,7 @@ struct mtk_raw_device *get_master_raw_dev(struct mtk_cam_device *cam,
 struct mtk_raw_device *get_slave_raw_dev(struct mtk_cam_device *cam,
 					 struct mtk_raw_pipeline *pipe)
 {
-	struct device *dev_slave;
+	struct device *dev_slave = NULL;
 	unsigned int i;
 
 	for (i = 0; i < cam->num_raw_drivers - 1; i++) {
@@ -4536,13 +4536,13 @@ struct mtk_raw_device *get_slave_raw_dev(struct mtk_cam_device *cam,
 		}
 	}
 
-	return dev_get_drvdata(dev_slave);
+	return dev_slave ? dev_get_drvdata(dev_slave) : NULL;
 }
 
 struct mtk_raw_device *get_slave2_raw_dev(struct mtk_cam_device *cam,
 					  struct mtk_raw_pipeline *pipe)
 {
-	struct device *dev_slave;
+	struct device *dev_slave = NULL;
 	unsigned int i;
 
 	for (i = 0; i < cam->num_raw_drivers; i++) {
@@ -4552,7 +4552,7 @@ struct mtk_raw_device *get_slave2_raw_dev(struct mtk_cam_device *cam,
 		}
 	}
 
-	return dev_get_drvdata(dev_slave);
+	return dev_slave ? dev_get_drvdata(dev_slave) : NULL;
 }
 
 struct mtk_yuv_device *get_yuv_dev(struct mtk_raw_device *raw_dev)
