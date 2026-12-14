@@ -2,6 +2,24 @@
 
 set -eo pipefail
 
+DO_UPLOAD=1
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --no-upload)
+            DO_UPLOAD=0
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--no-upload]"
+            exit 0
+            ;;
+        *)
+            echo "ERROR: Unknown argument: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
 export TZ=Asia/Kolkata
 export KBUILD_BUILD_USER=MAdMiZ
 export KBUILD_BUILD_HOST=Kali
@@ -48,20 +66,19 @@ fi
 TC_DIR="$ROOT_DIR/tc/zyc_clang"
 export HERMETIC_TOOLCHAIN=0
 
-# Ensure KernelSU-Next is initialized and linked
-if [ ! -f "$KERNEL_DIR/KernelSU-Next/kernel/Makefile" ]; then
+# Ensure KernelSU-Next is initialized and synced to the committed gitlink
+if [ -f "$KERNEL_DIR/.gitmodules" ] && grep -q "KernelSU-Next" "$KERNEL_DIR/.gitmodules"; then
+    echo "Syncing KernelSU-Next submodule..."
+    git -C "$KERNEL_DIR" submodule update --init --recursive KernelSU-Next
+elif [ ! -f "$KERNEL_DIR/KernelSU-Next/kernel/Makefile" ]; then
     echo "Initializing KernelSU-Next..."
-    if [ -f "$KERNEL_DIR/.gitmodules" ] && grep -q "KernelSU-Next" "$KERNEL_DIR/.gitmodules"; then
-        git -C "$KERNEL_DIR" submodule update --init --recursive KernelSU-Next
-    else
-        rm -rf "$KERNEL_DIR/KernelSU-Next"
-        (
-            cd "$KERNEL_DIR"
-            curl -LSs \
-                https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh \
-                | bash -
-        )
-    fi
+    rm -rf "$KERNEL_DIR/KernelSU-Next"
+    (
+        cd "$KERNEL_DIR"
+        curl -LSs \
+            https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh \
+            | bash -
+    )
 fi
 
 if [ ! -f "$KERNEL_DIR/KernelSU-Next/kernel/Makefile" ]; then
@@ -147,11 +164,14 @@ find . -maxdepth 1 -name "*.zip" -delete
 echo "Creating flashable zip..."
 zip -r9 "$ZIP_NAME" ./*
 
-echo "Uploading to sendit.sh..."
-UPLOAD_URL=$(curl -fsSL -T "$ZIP_NAME" https://sendit.sh)
-if [ -z "$UPLOAD_URL" ]; then
-    echo "ERROR: Upload failed!"
-    exit 1
+UPLOAD_URL="(skipped: --no-upload)"
+if [ "$DO_UPLOAD" -eq 1 ]; then
+    echo "Uploading to sendit.sh..."
+    UPLOAD_URL=$(curl -fsSL -T "$ZIP_NAME" https://sendit.sh)
+    if [ -z "$UPLOAD_URL" ]; then
+        echo "ERROR: Upload failed!"
+        exit 1
+    fi
 fi
 
 echo "Packing NetHunter modules..."
@@ -163,11 +183,14 @@ fi
 ROOT_DIR="$ROOT_DIR" OUT_DIR="$ROOT_DIR/out/android13-5.15" \
     "$SCRIPT_DIR/pack-nh-modules_air.sh" --no-upload --zip "$NH_ZIP"
 
-echo "Uploading nethunter_modules.zip to sendit.sh..."
-NH_UPLOAD_URL=$(curl -fsSL -T "$NH_ZIP" https://sendit.sh)
-if [ -z "$NH_UPLOAD_URL" ]; then
-    echo "ERROR: nethunter_modules.zip upload failed!"
-    exit 1
+NH_UPLOAD_URL="(skipped: --no-upload)"
+if [ "$DO_UPLOAD" -eq 1 ]; then
+    echo "Uploading nethunter_modules.zip to sendit.sh..."
+    NH_UPLOAD_URL=$(curl -fsSL -T "$NH_ZIP" https://sendit.sh)
+    if [ -z "$NH_UPLOAD_URL" ]; then
+        echo "ERROR: nethunter_modules.zip upload failed!"
+        exit 1
+    fi
 fi
 
 echo
