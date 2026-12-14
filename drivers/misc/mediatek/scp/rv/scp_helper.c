@@ -2064,6 +2064,11 @@ int scp_check_resource(void)
 #if SCP_RECOVERY_SUPPORT
 void scp_region_info_init(void)
 {
+	if (!SCP_TCM) {
+		pr_notice("[SCP] %s: SCP_TCM NULL, skipping init\n", __func__);
+		return;
+	}
+
 	/*get scp loader/firmware info from scp sram*/
 	scp_region_info = (SCP_TCM + SCP_REGION_INFO_OFFSET);
 	pr_debug("[SCP] scp_region_info = %px\n", scp_region_info);
