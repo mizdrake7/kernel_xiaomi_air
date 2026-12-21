@@ -115,8 +115,12 @@ static int wiphy_suspend(struct device *dev)
 			cfg80211_process_wiphy_works(rdev);
 			ret = rdev_suspend(rdev, NULL);
 		}
-		if (ret == 0)
-			rdev->suspended = true;
+		if (ret == 0) {
+			struct cfg80211_wiphy_work_state *ws =
+				cfg80211_get_wiphy_work_state(rdev);
+			if (ws)
+				ws->suspended = true;
+		}
 	}
 	wiphy_unlock(&rdev->wiphy);
 	rtnl_unlock();
@@ -136,8 +140,14 @@ static int wiphy_resume(struct device *dev)
 	wiphy_lock(&rdev->wiphy);
 	if (rdev->wiphy.registered && rdev->ops->resume)
 		ret = rdev_resume(rdev);
-	rdev->suspended = false;
-	queue_work(system_unbound_wq, &rdev->wiphy_work);
+	{
+		struct cfg80211_wiphy_work_state *ws =
+			cfg80211_get_wiphy_work_state(rdev);
+		if (ws) {
+			ws->suspended = false;
+			queue_work(system_unbound_wq, &ws->work);
+		}
+	}
 	wiphy_unlock(&rdev->wiphy);
 
 	if (ret)

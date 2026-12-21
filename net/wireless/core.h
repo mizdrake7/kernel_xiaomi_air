@@ -76,6 +76,14 @@ struct cfg80211_registered_device {
 	struct list_head sched_scan_req_list;
 	time64_t suspend_at;
 	struct wiphy_work scan_done_wk;
+	/*
+	 * ABI guard: commit 30dfeadf42cf shrank scan_done_wk from
+	 * struct work_struct (48B) to struct wiphy_work (24B). Preserve the
+	 * exact stock MT6835 offsetof(rdev, wiphy) == 0x560 expected by
+	 * prebuilt vendor_dlkm wlan_drv_gen4m_6835.ko.
+	 */
+	u8 __abi_pad_scan_done_wk[sizeof(struct work_struct) -
+				  sizeof(struct wiphy_work)];
 
 	struct genl_info *cur_cmd_info;
 
@@ -108,16 +116,27 @@ struct cfg80211_registered_device {
 	/* lock for all wdev lists */
 	spinlock_t mgmt_registrations_lock;
 
-	struct work_struct wiphy_work;
-	struct list_head wiphy_work_list;
-	/* protects the list above */
-	spinlock_t wiphy_work_lock;
-	bool suspended;
-
 	/* must be last because of the way we do wiphy_priv(),
 	 * and it should at least be aligned to NETDEV_ALIGN */
 	struct wiphy wiphy __aligned(NETDEV_ALIGN);
 };
+
+/*
+ * Out-of-band wiphy_work state (keeps fields added by ddb1bfbf4ab5 out of
+ * struct cfg80211_registered_device so offsetof(rdev, wiphy) stays at the
+ * stock 0x560 offset required by prebuilt wlan_drv_gen4m_6835.ko).
+ */
+struct cfg80211_wiphy_work_state {
+	struct cfg80211_registered_device *rdev;
+	struct work_struct work;
+	struct list_head list;
+	spinlock_t lock;
+	bool suspended;
+	struct rcu_head rcu;
+};
+
+struct cfg80211_wiphy_work_state *
+cfg80211_get_wiphy_work_state(struct cfg80211_registered_device *rdev);
 
 static inline
 struct cfg80211_registered_device *wiphy_to_rdev(struct wiphy *wiphy)
