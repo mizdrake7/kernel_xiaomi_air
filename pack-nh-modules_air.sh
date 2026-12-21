@@ -192,7 +192,11 @@ OPTIONAL_MODULES=(
     rtl88x2bu.ko
 )
 
-# GPU OC (1072 MHz MT6835M), thermal fixes, and ZRAM (LZ4KD) modules to auto-load
+# GPU/thermal/ZRAM modules that belong in vendor_boot (matching android_device_xiaomi_air second_stage)
+# Note: vendor_dlkm-only modules (mtk_bp_thl, gpueb, mtk_gpu_hal, mtk_gpufreq_wrapper,
+# mtk_gpufreq_mt6835, board_temp, charger_cooling) are still staged into nh_modules/ko/
+# so AnyKernel3 replaces them if a ROM keeps them in vendor_boot, but are NOT forced
+# into vendor_boot's modules.load to avoid duplicate/split-brain mismatches with /vendor_dlkm.
 GPU_THERMAL_MODULES=(
     mtk-mbox.ko
     mtk_rpmsg_mbox.ko
@@ -204,6 +208,11 @@ GPU_THERMAL_MODULES=(
     mtk_dynamic_loading_throttling.ko
     mtk_pbm.ko
     mtk_battery_oc_throttling.ko
+    zsmalloc.ko
+    zram.ko
+)
+
+VENDOR_DLKM_ONLY_SKIP_LOAD=(
     mtk_bp_thl.ko
     gpueb.ko
     mtk_gpu_hal.ko
@@ -211,8 +220,6 @@ GPU_THERMAL_MODULES=(
     mtk_gpufreq_mt6835.ko
     board_temp.ko
     charger_cooling.ko
-    zsmalloc.ko
-    zram.ko
 )
 
 # Stock HyperOS 2 modules whose ABI differs from OSS (held when Xiaomi stock-only modules exist)
@@ -265,6 +272,30 @@ XIAOMI_ABI_HOLD_MODULES=(
 
 read_list_items() {
     sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^$/d' "$1"
+}
+
+is_vendor_dlkm_only_mod() {
+    local target="$1" item
+    for item in "${VENDOR_DLKM_ONLY_SKIP_LOAD[@]}"; do
+        [ "$item" = "$target" ] && return 0
+    done
+    return 1
+}
+
+# Normalize modules.softdep for Android init:
+# - replace UTF-8 NBSP (0xC2 0xA0) with ASCII space
+# - insert space after pre:/post: when glued to a module name
+# - drop comment/blank lines and any malformed line with fewer than 4 fields
+sanitize_softdep() {
+    sed -e 's/\xc2\xa0/ /g' \
+        -e 's/\r$//' \
+        -e 's/^#.*//' \
+        -e 's/\b\(pre\|post\):\([^[:space:]]\)/\1: \2/g' \
+    | awk 'NF >= 4 && $1 == "softdep" {
+        out = $1;
+        for (i = 2; i <= NF; i++) out = out " " $i;
+        print out;
+    }'
 }
 
 if [ -n "$AK3_DIR" ] && [ -d "$AK3_DIR/modules" ]; then
@@ -377,9 +408,13 @@ if [ -n "$AK3_DIR" ]; then
     for mod in "${GPU_THERMAL_MODULES[@]}"; do
         found=$(find_fresh_ko "$mod" || true)
         if [ -n "$found" ]; then
-            echo "  + $(basename "$found") (gpu/thermal)"
             stage_ko "$found"
-            STAGED_LOAD_KOS+=("$mod")
+            if is_vendor_dlkm_only_mod "$mod"; then
+                echo "  + $(basename "$found") (staged only; vendor_dlkm-owned)"
+            else
+                echo "  + $(basename "$found") (gpu/thermal)"
+                STAGED_LOAD_KOS+=("$mod")
+            fi
         else
             echo "  ! Missing GPU/thermal module (or vermagic != $KREL): $mod" >&2
             MISSING_REQUIRED=$((MISSING_REQUIRED + 1))
@@ -498,7 +533,7 @@ if [ -n "$AK3_DIR" ]; then
 
         grep -v '^#' "$TMP_MOD_DIR/modules.alias" | sed '/^[[:space:]]*$/d' > "$AK3_NH_DIR/modules.alias" || true
 
-        SOFTDEP_LINES=$(grep -v '^#' "$TMP_MOD_DIR/modules.softdep" | sed '/^[[:space:]]*$/d' || true)
+        SOFTDEP_LINES=$(sanitize_softdep < "$TMP_MOD_DIR/modules.softdep" || true)
         if [ -n "$SOFTDEP_LINES" ]; then
             printf '%s\n' "$SOFTDEP_LINES" > "$AK3_NH_DIR/modules.softdep"
         fi
@@ -536,7 +571,6 @@ fi
 echo "[*] Copying metadata..."
 for f in \
     modules.alias \
-    modules.softdep \
     modules.order \
     modules.load \
     modules.load.recovery
@@ -546,6 +580,11 @@ do
         cp -a "$META_DIR/$f" "$OUT/"
     fi
 done
+
+if [ -f "$META_DIR/modules.softdep" ]; then
+    echo "  + modules.softdep (sanitized)"
+    sanitize_softdep < "$META_DIR/modules.softdep" > "$OUT/modules.softdep"
+fi
 
 if [ -f "$META_DIR/modules.dep" ]; then
     echo "  + modules.dep (flattened)"
