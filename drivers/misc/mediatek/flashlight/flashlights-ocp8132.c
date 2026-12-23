@@ -18,6 +18,9 @@
 #include <linux/platform_device.h>
 #include <linux/hrtimer.h>
 #include <linux/ktime.h>
+#include <linux/kthread.h>
+#include <linux/sched.h>
+#include <linux/atomic.h>
 #include <linux/workqueue.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -43,6 +46,8 @@ static struct work_struct cust_work;
 #define CUST_GPIO_FLASH 32
 #define CUST_GPIO_TORCH 16
 #define CUST_GPIO_TIMEOUT 400 /* ms */
+#define OCP8132_TORCH_MAX_LEVEL 32
+#define OCP8132_PWM_PERIOD_NS 4000000ULL /* 250 Hz, 125 us per step */
 #define CUST_CHANNEL_CH1 0
 #define CUST_CHANNEL_CH2 1
 #define CUST_PINCTRL_PINSTATE_OFF 0
@@ -58,6 +63,14 @@ static struct pinctrl_state *cust_en_high;
 static struct pinctrl_state *cust_en_low;
 static struct pinctrl_state *cust_strobe_high;
 static struct pinctrl_state *cust_strobe_low;
+static DEFINE_MUTEX(torch_ctrl_mutex);
+static DEFINE_MUTEX(torch_hw_mutex);
+static struct hrtimer torch_pwm_timer;
+static struct task_struct *torch_pwm_task;
+static atomic_t torch_pwm_duty = ATOMIC_INIT(0);
+static atomic_t torch_pwm_phase = ATOMIC_INIT(0);
+static atomic_t torch_pwm_req = ATOMIC_INIT(-1);
+static int torch_last_val;
 /* define usage count */
 static int use_count;
 /* platform data */
@@ -132,45 +145,126 @@ static int cust_pinctrl_init(struct platform_device *pdev)
 	}
 	return ret;
 }
-static int cust_pinctrl_set(int pin, int state)
+static int ocp8132_pwm_thread_fn(void *data)
+{
+	while (!kthread_should_stop()) {
+		int req;
+		int duty;
+
+		set_current_state(TASK_INTERRUPTIBLE);
+		req = atomic_xchg(&torch_pwm_req, -1);
+		if (req < 0) {
+			if (kthread_should_stop()) {
+				__set_current_state(TASK_RUNNING);
+				break;
+			}
+			schedule();
+			continue;
+		}
+		__set_current_state(TASK_RUNNING);
+
+		mutex_lock(&torch_hw_mutex);
+		duty = atomic_read(&torch_pwm_duty);
+		if (duty > 0 && duty < OCP8132_TORCH_MAX_LEVEL &&
+		    !IS_ERR_OR_NULL(cust_pinctrl)) {
+			if (req > 0 && !IS_ERR_OR_NULL(cust_en_high))
+				pinctrl_select_state(cust_pinctrl, cust_en_high);
+			else if (req == 0 && !IS_ERR_OR_NULL(cust_en_low))
+				pinctrl_select_state(cust_pinctrl, cust_en_low);
+		}
+		mutex_unlock(&torch_hw_mutex);
+	}
+	__set_current_state(TASK_RUNNING);
+	return 0;
+}
+
+static enum hrtimer_restart ocp8132_pwm_timer_fn(struct hrtimer *timer)
+{
+	int duty = atomic_read(&torch_pwm_duty);
+	int next_on;
+	u64 step_ns = OCP8132_PWM_PERIOD_NS / OCP8132_TORCH_MAX_LEVEL;
+	u64 delay_ns;
+
+	if (duty <= 0 || duty >= OCP8132_TORCH_MAX_LEVEL)
+		return HRTIMER_NORESTART;
+
+	next_on = !atomic_read(&torch_pwm_phase);
+	atomic_set(&torch_pwm_phase, next_on);
+	atomic_set(&torch_pwm_req, next_on);
+	if (torch_pwm_task)
+		wake_up_process(torch_pwm_task);
+
+	delay_ns = next_on ? (u64)duty * step_ns
+			   : (u64)(OCP8132_TORCH_MAX_LEVEL - duty) * step_ns;
+	hrtimer_forward_now(timer, ns_to_ktime(delay_ns));
+	return HRTIMER_RESTART;
+}
+
+static void ocp8132_pwm_stop(void)
+{
+	atomic_set(&torch_pwm_duty, 0);
+	hrtimer_cancel(&torch_pwm_timer);
+	atomic_set(&torch_pwm_req, -1);
+	mutex_lock(&torch_hw_mutex);
+	mutex_unlock(&torch_hw_mutex);
+}
+
+static int cust_pinctrl_set_hw(int pin, int state)
 {
 	int ret = 0;
-	if (IS_ERR(cust_pinctrl)) {
+
+	if (IS_ERR_OR_NULL(cust_pinctrl)) {
 		pr_err("pinctrl is not available\n");
 		return -1;
 	}
+
+	mutex_lock(&torch_hw_mutex);
 	switch (pin) {
 	case CUST_CHANNEL_CH1:
 		if (state == CUST_PINCTRL_PINSTATE_OFF &&
-				!IS_ERR(cust_en_low) && !IS_ERR(cust_strobe_low))
-		{
+				!IS_ERR(cust_en_low) && !IS_ERR(cust_strobe_low)) {
 			pinctrl_select_state(cust_pinctrl, cust_en_low);
 			pinctrl_select_state(cust_pinctrl, cust_strobe_low);
 		} else if (state == CUST_PINCTRL_PINSTATE_ON) {
 			if (cust_gpio_is_torch(cust_gpio_level_ch1) &&
-				!IS_ERR(cust_en_high) && !IS_ERR(cust_strobe_low))
-			{
-				pinctrl_select_state(cust_pinctrl, cust_en_high);
+				!IS_ERR(cust_en_high) && !IS_ERR(cust_strobe_low)) {
 				pinctrl_select_state(cust_pinctrl, cust_strobe_low);
+				pinctrl_select_state(cust_pinctrl, cust_en_high);
 				pr_debug("torch on\n");
 			} else if (cust_gpio_is_strobe(cust_gpio_level_ch1) &&
-				!IS_ERR(cust_en_low) && !IS_ERR(cust_strobe_high))
-			{
+				!IS_ERR(cust_en_low) && !IS_ERR(cust_strobe_high)) {
 				pinctrl_select_state(cust_pinctrl, cust_en_low);
 				pinctrl_select_state(cust_pinctrl, cust_strobe_high);
 				pr_debug("strobe on\n");
 			} else {
-				pr_err("level(%d) or pin error \n", cust_gpio_level_ch1);
- 			}
- 		} else {
+				pr_err("level(%d) or pin error\n", cust_gpio_level_ch1);
+			}
+		} else {
 			pr_err("set err, pin(%d) state(%d)\n", pin, state);
- 		}
+		}
 		break;
 	default:
 		pr_err("default set err, pin(%d) state(%d)\n", pin, state);
 		break;
 	}
-	pr_info("pin(%d) state(%d)\n", pin, state);
+	mutex_unlock(&torch_hw_mutex);
+	pr_debug("pin(%d) state(%d)\n", pin, state);
+	return ret;
+}
+
+static int cust_pinctrl_set(int pin, int state)
+{
+	int ret;
+
+	mutex_lock(&torch_ctrl_mutex);
+	ocp8132_pwm_stop();
+	ret = cust_pinctrl_set_hw(pin, state);
+	if (pin == CUST_CHANNEL_CH1 && state == CUST_PINCTRL_PINSTATE_ON &&
+	    cust_gpio_is_torch(cust_gpio_level_ch1))
+		torch_last_val = OCP8132_TORCH_MAX_LEVEL;
+	else
+		torch_last_val = 0;
+	mutex_unlock(&torch_ctrl_mutex);
 	return ret;
 }
 /******************************************************************************
@@ -373,38 +467,62 @@ static int cust_chip_init(void)
 	 */
 	return 0;
 }
-//static int flash_is_use = 0;
-unsigned char last_val = 0;
 static ssize_t mt_cust_gpio_torch_brightness_show(struct device *dev,
 					struct device_attribute *attr,
 					char *buf)
 {
-	unsigned char reg_val = 0;
-	reg_val  = last_val;
-	return snprintf(buf, 10, "%d\n", reg_val);
+	int val;
+
+	mutex_lock(&torch_ctrl_mutex);
+	val = torch_last_val;
+	mutex_unlock(&torch_ctrl_mutex);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", val);
 }
 static ssize_t mt_cust_gpio_torch_brightness_store(struct device *dev,
 					 struct device_attribute *attr,
 					 const char *buf, size_t count)
 {
-	int ret = 0;
-	unsigned long value = 0;
-	ret = kstrtoul(buf, 10, &value);
-	if (ret < 0)
-		return ret;
-	pr_info("%s value is %d,length is %d\n",__func__,value,strlen(buf));
-	value = cust_gpio_verify_level(value);
-	last_val = value;
-    if (value > 0) {
-		cust_set_level(CUST_CHANNEL_CH1, value);
-		cust_pinctrl_set(CUST_CHANNEL_CH1, CUST_PINCTRL_PINSTATE_LOW);
-    } else {
-		cust_pinctrl_set(CUST_CHANNEL_CH1, CUST_PINCTRL_PINSTATE_OFF);
-    }
-	if(strlen(buf) >= 2)
-		count = strlen(buf) - 1;
-	else
-		count = 1;
+	int value;
+	int prev_duty;
+	u64 step_ns = OCP8132_PWM_PERIOD_NS / OCP8132_TORCH_MAX_LEVEL;
+
+	if (kstrtoint(buf, 0, &value))
+		return -EINVAL;
+
+	if (value < 0)
+		value = 0;
+	else if (value > OCP8132_TORCH_MAX_LEVEL)
+		value = OCP8132_TORCH_MAX_LEVEL;
+
+	pr_debug("value is %d\n", value);
+
+	mutex_lock(&torch_ctrl_mutex);
+	prev_duty = atomic_read(&torch_pwm_duty);
+
+	if (value == 0) {
+		ocp8132_pwm_stop();
+		cust_pinctrl_set_hw(CUST_CHANNEL_CH1, CUST_PINCTRL_PINSTATE_OFF);
+	} else if (value >= OCP8132_TORCH_MAX_LEVEL || !torch_pwm_task) {
+		ocp8132_pwm_stop();
+		cust_set_level(CUST_CHANNEL_CH1, 1);
+		cust_pinctrl_set_hw(CUST_CHANNEL_CH1, CUST_PINCTRL_PINSTATE_ON);
+	} else if (prev_duty > 0 && prev_duty < OCP8132_TORCH_MAX_LEVEL) {
+		atomic_set(&torch_pwm_duty, value);
+	} else {
+		ocp8132_pwm_stop();
+		cust_set_level(CUST_CHANNEL_CH1, 1);
+		cust_pinctrl_set_hw(CUST_CHANNEL_CH1, CUST_PINCTRL_PINSTATE_ON);
+		atomic_set(&torch_pwm_phase, 1);
+		atomic_set(&torch_pwm_duty, value);
+		hrtimer_start(&torch_pwm_timer,
+			      ns_to_ktime((u64)value * step_ns),
+			      HRTIMER_MODE_REL);
+	}
+
+	torch_last_val = value;
+	mutex_unlock(&torch_ctrl_mutex);
+
 	return count;
 }
 static DEVICE_ATTR(torch_brightness, 0664, mt_cust_gpio_torch_brightness_show, mt_cust_gpio_torch_brightness_store);
@@ -497,6 +615,16 @@ static int cust_probe(struct platform_device *pdev)
 	hrtimer_init(&cust_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	cust_timer.function = cust_timer_func;
 	cust_timeout_ms = 100;
+	hrtimer_init(&torch_pwm_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	torch_pwm_timer.function = ocp8132_pwm_timer_fn;
+	torch_pwm_task = kthread_run(ocp8132_pwm_thread_fn, NULL,
+				     "ocp8132_pwm");
+	if (IS_ERR(torch_pwm_task)) {
+		pr_warn("Failed to create ocp8132_pwm kthread, using steady torch\n");
+		torch_pwm_task = NULL;
+	} else {
+		sched_set_fifo(torch_pwm_task);
+	}
 	/* init chip hw */
 	cust_chip_init();
 	/* clear usage count */
@@ -525,6 +653,10 @@ static int cust_probe(struct platform_device *pdev)
 	printk("robe_debug: %s run. end. success.\n", __func__);
 	return 0;
 err:
+	if (torch_pwm_task) {
+		kthread_stop(torch_pwm_task);
+		torch_pwm_task = NULL;
+	}
 	return err;
 }
 static int cust_remove(struct platform_device *pdev)
@@ -532,6 +664,16 @@ static int cust_remove(struct platform_device *pdev)
 	struct cust_platform_data *pdata = dev_get_platdata(&pdev->dev);
 	int i;
 	pr_debug("Remove start.\n");
+	sysfs_remove_group(&pdev->dev.kobj, &cust_gpio_attribute_group);
+	mutex_lock(&torch_ctrl_mutex);
+	ocp8132_pwm_stop();
+	cust_pinctrl_set_hw(CUST_CHANNEL_CH1, CUST_PINCTRL_PINSTATE_OFF);
+	torch_last_val = 0;
+	mutex_unlock(&torch_ctrl_mutex);
+	if (torch_pwm_task) {
+		kthread_stop(torch_pwm_task);
+		torch_pwm_task = NULL;
+	}
 	pdev->dev.platform_data = NULL;
 	/* unregister flashlight device */
 	if (pdata && pdata->channel_num)
@@ -544,6 +686,14 @@ static int cust_remove(struct platform_device *pdev)
 	flush_work(&cust_work);
 	pr_debug("Remove done.\n");
 	return 0;
+}
+static void cust_shutdown(struct platform_device *pdev)
+{
+	mutex_lock(&torch_ctrl_mutex);
+	ocp8132_pwm_stop();
+	cust_pinctrl_set_hw(CUST_CHANNEL_CH1, CUST_PINCTRL_PINSTATE_OFF);
+	torch_last_val = 0;
+	mutex_unlock(&torch_ctrl_mutex);
 }
 #ifdef CONFIG_OF
 static const struct of_device_id cust_gpio_of_match[] = {
@@ -565,6 +715,7 @@ MODULE_DEVICE_TABLE(platform, cust_gpio_platform_device);
 static struct platform_driver cust_platform_driver = {
 	.probe = cust_probe,
 	.remove = cust_remove,
+	.shutdown = cust_shutdown,
 	.driver = {
 		.name = CUST_NAME,
 		.owner = THIS_MODULE,
