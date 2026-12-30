@@ -30,6 +30,7 @@
 #include "mtk_heap.h"
 #include "page_pool.h"
 #include "deferred-free-helper.h"
+#include "recycle_helper.h"
 
 static struct dma_heap *sys_heap;
 static struct dma_heap *sys_uncached_heap;
@@ -63,6 +64,14 @@ struct system_heap_buffer {
 	char                     pid_name[TASK_COMM_LEN];
 	char                     tid_name[TASK_COMM_LEN];
 	unsigned long long       ts; /* us */
+};
+
+struct system_heap_recycle_ctx {
+	struct sg_recycle_plan plan;
+	struct sg_table **in_tables;
+	struct sg_table **out_tables;
+	struct dma_buf **out_bufs;
+	u32 out_count;
 };
 
 #define LOW_ORDER_GFP (GFP_HIGHUSER | __GFP_ZERO )
@@ -1008,6 +1017,202 @@ static struct dma_buf *mtk_mm_heap_allocate(struct dma_heap *heap,
 				       &mtk_mm_heap_buf_ops);
 }
 
+static struct page *system_heap_alloc_pages_cb(void *priv, unsigned long size_remaining,
+					       unsigned int max_order)
+{
+	return alloc_largest_available(size_remaining, max_order);
+}
+
+/* Like system_heap_alloc_pages_cb(), but also flush dirty cache lines from zeroing to RAM. */
+static struct page *system_uncached_heap_alloc_pages_cb(void *priv, unsigned long size_remaining,
+							unsigned int max_order)
+{
+	struct device *dev = dma_heap_get_dev(priv);
+	struct page *page;
+	dma_addr_t addr;
+
+	page = alloc_largest_available(size_remaining, max_order);
+	if (!page)
+		return NULL;
+
+	/*
+	 * Pages are zeroed through the cacheable linear map (either via __GFP_ZERO or when
+	 * returned to the page pool), leaving dirty cache lines. Uncached buffers bypass the CPU
+	 * cache, so if those dirty lines were evicted later they would overwrite buffer contents
+	 * with stale zeros. Map (which cleans and invalidates the cache) and unmap the page now
+	 * so RAM holds the zeros and no dirty cache lines remain.
+	 */
+	addr = dma_map_page(dev, page, 0, page_size(page), DMA_BIDIRECTIONAL);
+	if (dma_mapping_error(dev, addr)) {
+		__free_pages(page, compound_order(page));
+		return NULL;
+	}
+	dma_unmap_page(dev, addr, page_size(page), DMA_BIDIRECTIONAL);
+
+	return page;
+}
+
+static void system_heap_free_recycle_ctx(struct system_heap_recycle_ctx *ctx)
+{
+	kfree(ctx->out_bufs);
+	kfree(ctx->out_tables);
+	kfree(ctx->in_tables);
+	kfree(ctx);
+}
+
+static void system_heap_abort_recycle(struct dma_heap *heap, void *recycle_priv)
+{
+	struct system_heap_recycle_ctx *ctx = recycle_priv;
+	u32 i;
+
+	sg_recycle_plan_abort(&ctx->plan);
+	for (i = 0; ctx->out_bufs && i < ctx->out_count; i++) {
+		if (ctx->out_bufs[i])
+			dma_buf_put(ctx->out_bufs[i]);
+	}
+	system_heap_free_recycle_ctx(ctx);
+}
+
+static int validate_input_bufs(struct dma_heap *heap, bool uncached, u32 in_count,
+			       struct dma_buf **in_bufs, struct sg_table **in_tables)
+{
+	u32 i;
+
+	for (i = 0; i < in_count; i++) {
+		struct system_heap_buffer *in_buf;
+		bool busy;
+
+		if (in_bufs[i]->ops != &system_heap_buf_ops)
+			return -EINVAL;
+
+		in_buf = in_bufs[i]->priv;
+		if (in_buf->heap != heap || in_buf->uncached != uncached)
+			return -EINVAL;
+
+		mutex_lock(&in_buf->lock);
+		busy = !list_empty(&in_buf->attachments) || in_buf->vmap_cnt;
+		mutex_unlock(&in_buf->lock);
+		if (busy)
+			return -EBUSY;
+
+		/*
+		 * Plan around the donor's sg_table while it's held; sg_recycle_plan_commit()
+		 * transfers ownership of reused pages out of it once donors are isolated.
+		 */
+		in_tables[i] = &in_buf->sg_table;
+	}
+
+	return 0;
+}
+
+static void *system_heap_do_prepare_recycle(struct dma_heap *heap, u32 in_count,
+					    struct dma_buf **in_bufs, u32 out_count,
+					    const u64 *out_lens, u32 fd_flags, bool uncached)
+{
+	struct system_heap_recycle_ctx *ctx;
+	u32 i;
+	int ret;
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return ERR_PTR(-ENOMEM);
+	ctx->out_count = out_count;
+
+	ctx->in_tables = kmalloc_array(in_count, sizeof(*ctx->in_tables), GFP_KERNEL);
+	ctx->out_tables = kmalloc_array(out_count, sizeof(*ctx->out_tables), GFP_KERNEL);
+	ctx->out_bufs = kcalloc(out_count, sizeof(*ctx->out_bufs), GFP_KERNEL);
+	if (!ctx->in_tables || !ctx->out_tables || !ctx->out_bufs) {
+		ret = -ENOMEM;
+		goto err_abort;
+	}
+
+	ret = validate_input_bufs(heap, uncached, in_count, in_bufs, ctx->in_tables);
+	if (ret)
+		goto err_abort;
+
+	ret = sg_recycle_plan_prepare(&ctx->plan, in_count, ctx->in_tables, out_count, out_lens,
+				      orders[0],
+				      uncached ? system_uncached_heap_alloc_pages_cb :
+						 system_heap_alloc_pages_cb,
+				      heap);
+	if (ret)
+		goto err_abort;
+
+	/*
+	 * Export the outputs with empty sg_tables, which system_heap_dma_buf_release() handles if
+	 * the recycle is aborted. Nothing can access them before system_heap_recycle() populates
+	 * them, since their FDs are only installed afterwards.
+	 */
+	for (i = 0; i < out_count; i++) {
+		DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
+		struct system_heap_buffer *buf;
+		struct dma_buf *dmabuf;
+		struct task_struct *task = current->group_leader;
+
+		buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+		if (!buf) {
+			ret = -ENOMEM;
+			goto err_abort;
+		}
+
+		INIT_LIST_HEAD(&buf->attachments);
+		mutex_init(&buf->lock);
+		mutex_init(&buf->map_lock);
+		buf->heap = heap;
+		buf->len = out_lens[i];
+		buf->uncached = uncached;
+		get_task_comm(buf->pid_name, task);
+		get_task_comm(buf->tid_name, current);
+		buf->pid = task_pid_nr(task);
+		buf->tid = task_pid_nr(current);
+		buf->ts = sched_clock() / 1000;
+		buf->show = system_buf_priv_dump;
+
+		exp_info.exp_name = dma_heap_get_name(heap);
+		exp_info.ops = &system_heap_buf_ops;
+		exp_info.size = buf->len;
+		exp_info.flags = fd_flags;
+		exp_info.priv = buf;
+
+		dmabuf = dma_buf_export(&exp_info);
+		if (IS_ERR(dmabuf)) {
+			kfree(buf);
+			ret = PTR_ERR(dmabuf);
+			goto err_abort;
+		}
+
+		atomic64_add(dmabuf->size, &dma_heap_normal_total);
+		ctx->out_bufs[i] = dmabuf;
+		ctx->out_tables[i] = &buf->sg_table;
+	}
+
+	return ctx;
+
+err_abort:
+	system_heap_abort_recycle(heap, ctx);
+	return ERR_PTR(ret);
+}
+
+static void system_heap_recycle(struct dma_heap *heap, void *recycle_priv,
+				struct dma_buf **out_bufs)
+{
+	struct system_heap_recycle_ctx *ctx = recycle_priv;
+	u32 i;
+
+	sg_recycle_plan_commit(&ctx->plan, ctx->in_tables, ctx->out_tables);
+	for (i = 0; i < ctx->out_count; i++)
+		out_bufs[i] = ctx->out_bufs[i];
+	system_heap_free_recycle_ctx(ctx);
+}
+
+static void *system_heap_prepare_recycle(struct dma_heap *heap, u32 in_count,
+					 struct dma_buf **in_bufs, u32 out_count,
+					 const u64 *out_lens, u32 fd_flags, u64 heap_flags)
+{
+	return system_heap_do_prepare_recycle(heap, in_count, in_bufs, out_count, out_lens,
+					      fd_flags, false);
+}
+
 static long system_get_pool_size(struct dma_heap *heap)
 {
 	int i;
@@ -1023,9 +1228,14 @@ static long system_get_pool_size(struct dma_heap *heap)
 	return num_pages << PAGE_SHIFT;
 }
 
-static const struct dma_heap_ops system_heap_ops = {
-	.allocate = system_heap_allocate,
-	.get_pool_size = system_get_pool_size,
+static const struct dma_heap_ops_ext system_heap_ops = {
+	.ops = {
+		.allocate = system_heap_allocate,
+		.get_pool_size = system_get_pool_size,
+	},
+	.prepare_recycle = system_heap_prepare_recycle,
+	.abort_recycle = system_heap_abort_recycle,
+	.recycle = system_heap_recycle,
 };
 
 static const struct dma_heap_ops mtk_mm_heap_ops = {
@@ -1050,6 +1260,15 @@ static struct dma_buf *mtk_mm_uncached_heap_allocate(struct dma_heap *heap,
 				       &mtk_mm_heap_buf_ops);
 }
 
+static void *system_uncached_heap_prepare_recycle(struct dma_heap *heap, u32 in_count,
+						  struct dma_buf **in_bufs, u32 out_count,
+						  const u64 *out_lens, u32 fd_flags,
+						  u64 heap_flags)
+{
+	return system_heap_do_prepare_recycle(heap, in_count, in_bufs, out_count, out_lens,
+					      fd_flags, true);
+}
+
 /* Dummy function to be used until we can call coerce_mask_and_coherent */
 static struct dma_buf *uncached_heap_not_initialized(struct dma_heap *heap,
 						     unsigned long len,
@@ -1059,9 +1278,24 @@ static struct dma_buf *uncached_heap_not_initialized(struct dma_heap *heap,
 	return ERR_PTR(-EBUSY);
 }
 
-static struct dma_heap_ops system_uncached_heap_ops = {
+static void *system_uncached_heap_prepare_recycle_not_initialized(struct dma_heap *heap,
+								  u32 in_count,
+								  struct dma_buf **in_bufs,
+								  u32 out_count,
+								  const u64 *out_lens,
+								  u32 fd_flags, u64 heap_flags)
+{
+	return ERR_PTR(-EBUSY);
+}
+
+static struct dma_heap_ops_ext system_uncached_heap_ops = {
 	/* After system_heap_create is complete, we will swap this */
-	.allocate = uncached_heap_not_initialized,
+	.ops = {
+		.allocate = uncached_heap_not_initialized,
+	},
+	.prepare_recycle = system_uncached_heap_prepare_recycle_not_initialized,
+	.abort_recycle = system_heap_abort_recycle,
+	.recycle = system_heap_recycle,
 };
 
 static struct dma_heap_ops mtk_mm_uncached_heap_ops = {
@@ -1165,6 +1399,7 @@ static int set_heap_dev_dma(struct device *heap_dev)
 static int system_heap_create(void)
 {
 	struct dma_heap_export_info exp_info;
+	struct dma_heap_export_info_ext ext_exp_info;
 	int i, err = 0;
 
 	for (i = 0; i < NUM_ORDERS; i++) {
@@ -1182,14 +1417,15 @@ static int system_heap_create(void)
 
 	/* system & mtk_mm heap use same heap show */
 	exp_info.priv = (void *)&system_heap_priv;
+	ext_exp_info.priv = (void *)&system_heap_priv;
 
-	exp_info.name = "system";
-	exp_info.ops = &system_heap_ops;
+	ext_exp_info.name = "system";
+	ext_exp_info.ops = &system_heap_ops;
 
-	sys_heap = dma_heap_add(&exp_info);
+	sys_heap = dma_heap_add_ext(&ext_exp_info);
 	if (IS_ERR(sys_heap))
 		return PTR_ERR(sys_heap);
-	pr_info("%s add heap[%s] success\n", __func__, exp_info.name);
+	pr_info("%s add heap[%s] success\n", __func__, ext_exp_info.name);
 
 	exp_info.name = "mtk_mm";
 	exp_info.ops = &mtk_mm_heap_ops;
@@ -1199,10 +1435,10 @@ static int system_heap_create(void)
 		return PTR_ERR(mtk_mm_heap);
 	pr_info("%s add heap[%s] success\n", __func__, exp_info.name);
 
-	exp_info.name = "system-uncached";
-	exp_info.ops = &system_uncached_heap_ops;
+	ext_exp_info.name = "system-uncached";
+	ext_exp_info.ops = &system_uncached_heap_ops;
 
-	sys_uncached_heap = dma_heap_add(&exp_info);
+	sys_uncached_heap = dma_heap_add_ext(&ext_exp_info);
 	if (IS_ERR(sys_uncached_heap))
 		return PTR_ERR(sys_uncached_heap);
 
@@ -1210,9 +1446,10 @@ static int system_heap_create(void)
 	if (err)
 		return err;
 
-	mb(); /* make sure we only set allocate after dma_mask is set */
-	system_uncached_heap_ops.allocate = system_uncached_heap_allocate;
-	pr_info("%s add heap[%s] success\n", __func__, exp_info.name);
+	mb(); /* make sure we only set allocate/prepare_recycle after dma_mask is set */
+	system_uncached_heap_ops.ops.allocate = system_uncached_heap_allocate;
+	system_uncached_heap_ops.prepare_recycle = system_uncached_heap_prepare_recycle;
+	pr_info("%s add heap[%s] success\n", __func__, ext_exp_info.name);
 
 	exp_info.name = "mtk_mm-uncached";
 	exp_info.ops = &mtk_mm_uncached_heap_ops;

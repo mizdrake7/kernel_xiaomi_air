@@ -173,7 +173,7 @@ struct p9_dirent {
 	struct p9_qid qid;
 	u64 d_off;
 	unsigned char d_type;
-	char *d_name;
+	char d_name[256];
 };
 
 struct iov_iter;

@@ -459,21 +459,21 @@ static struct sock *run_bpf_filter(struct sock_reuseport *reuse, u16 socks,
 static struct sock *reuseport_select_sock_by_hash(struct sock_reuseport *reuse,
 						  u32 hash, u16 num_socks)
 {
-	struct sock *sk;
 	int i, j;
 
 	i = j = reciprocal_scale(hash, num_socks);
-	while (1) {
-		sk = READ_ONCE(reuse->socks[i]);
+	do {
+		struct sock *sk = READ_ONCE(reuse->socks[i]);
+
 		if (sk->sk_state != TCP_ESTABLISHED)
 			return sk;
 
 		i++;
 		if (i >= num_socks)
 			i = 0;
-		if (i == j)
-			return NULL;
-	}
+	} while (i != j);
+
+	return NULL;
 }
 
 /**
