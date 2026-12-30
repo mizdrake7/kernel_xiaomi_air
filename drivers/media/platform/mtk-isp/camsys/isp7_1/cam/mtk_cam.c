@@ -4526,7 +4526,7 @@ struct mtk_raw_device *get_master_raw_dev(struct mtk_cam_device *cam,
 struct mtk_raw_device *get_slave_raw_dev(struct mtk_cam_device *cam,
 					 struct mtk_raw_pipeline *pipe)
 {
-	struct device *dev_slave;
+	struct device *dev_slave = NULL;
 	unsigned int i;
 
 	for (i = 0; i < cam->num_raw_drivers - 1; i++) {
@@ -4536,13 +4536,13 @@ struct mtk_raw_device *get_slave_raw_dev(struct mtk_cam_device *cam,
 		}
 	}
 
-	return dev_get_drvdata(dev_slave);
+	return (dev_slave) ? dev_get_drvdata(dev_slave) : NULL;
 }
 
 struct mtk_raw_device *get_slave2_raw_dev(struct mtk_cam_device *cam,
 					  struct mtk_raw_pipeline *pipe)
 {
-	struct device *dev_slave;
+	struct device *dev_slave = NULL;
 	unsigned int i;
 
 	for (i = 0; i < cam->num_raw_drivers; i++) {
@@ -4552,7 +4552,7 @@ struct mtk_raw_device *get_slave2_raw_dev(struct mtk_cam_device *cam,
 		}
 	}
 
-	return dev_get_drvdata(dev_slave);
+	return (dev_slave) ? dev_get_drvdata(dev_slave) : NULL;
 }
 
 struct mtk_yuv_device *get_yuv_dev(struct mtk_raw_device *raw_dev)
@@ -4930,6 +4930,9 @@ static int isp_composer_handler(struct rpmsg_device *rpdev, void *data,
 	if (ipi_msg->cmd_id != CAM_CMD_ACK ||
 	    (ipi_msg->ack_data.ack_cmd_id != CAM_CMD_FRAME &&
 	     ipi_msg->ack_data.ack_cmd_id != CAM_CMD_DESTROY_SESSION))
+		return -EINVAL;
+
+	if (ipi_msg->cookie.session_id >= cam->max_stream_num)
 		return -EINVAL;
 
 	if (ipi_msg->ack_data.ack_cmd_id == CAM_CMD_FRAME) {
